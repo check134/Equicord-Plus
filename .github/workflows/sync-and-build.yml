@@ -41,13 +41,13 @@ jobs:
           git fetch origin main custom
 
           # 1) 上游 -> main（同步分支，永远跟官方一致，只多一个 workflow 文件）
-          git checkout main
+          git checkout -B main origin/main
           git merge upstream/main --no-edit
           git push origin main
 
           # 2) main -> custom（自定义分支，带汉化插件和管理器）
           #    冲突时这里直接失败、不出包，等人工处理，绝不发坏包
-          git checkout custom
+          git checkout -B custom origin/custom
           git merge main --no-edit
           git push origin custom
 
