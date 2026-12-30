@@ -27,6 +27,9 @@ const EQUICORD_DIR = join(__dirname, "../../");
 
 const execFile = promisify(cpExecFile);
 
+const UPDATE_REPO_URL = "https://github.com/check134/Equicord-Plus.git";
+const UPDATE_BRANCH = "custom";
+
 const isFlatpak = process.platform === "linux" && !!process.env.FLATPAK_ID;
 
 if (process.platform === "darwin") process.env.PATH = `/usr/local/bin:${process.env.PATH}`;
@@ -39,21 +42,13 @@ function git(...args: string[]) {
 }
 
 async function getRepo() {
-    const res = await git("remote", "get-url", "origin");
-    return res.stdout.trim()
-        .replace(/git@(.+):/, "https://$1/")
-        .replace(/\.git$/, "");
+    return UPDATE_REPO_URL.replace(/\.git$/, "");
 }
 
 async function calculateGitChanges() {
-    await git("fetch");
+    await git("fetch", UPDATE_REPO_URL, UPDATE_BRANCH);
 
-    const branch = (await git("branch", "--show-current")).stdout.trim();
-
-    const existsOnOrigin = (await git("ls-remote", "origin", branch)).stdout.length > 0;
-    if (!existsOnOrigin) return [];
-
-    const res = await git("log", `HEAD...origin/${branch}`, "--pretty=format:%an/%H/%s");
+    const res = await git("log", "HEAD...FETCH_HEAD", "--pretty=format:%an/%H/%s");
 
     const commits = res.stdout.trim();
     return commits ? commits.split("\n").map(line => {
@@ -66,8 +61,8 @@ async function calculateGitChanges() {
 }
 
 async function pull() {
-    const res = await git("pull");
-    return res.stdout.includes("Fast-forward");
+    const res = await git("pull", "--ff-only", UPDATE_REPO_URL, UPDATE_BRANCH);
+    return res.stdout.includes("Fast-forward") || res.stdout.includes("Already up to date");
 }
 
 async function build() {
