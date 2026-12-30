@@ -25,7 +25,11 @@ lerna-debug.log*
 *.tsbuildinfo
 
 .modules/
-src/userplugins
+src/userplugins/*
+!src/userplugins/vencordZhCN
+!src/userplugins/vencordZhCN/**
+!src/userplugins/githubPluginManager
+!src/userplugins/githubPluginManager/**
 
 ExtensionCache/
 /settings
