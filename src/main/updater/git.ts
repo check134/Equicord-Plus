@@ -16,14 +16,33 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
 */
 
-import { execFile as cpExecFile } from "child_process";
-import { join } from "path";
+import { execFile as cpExecFile, spawn } from "child_process";
+import { existsSync, mkdirSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
+import { dirname, join } from "path";
 import { promisify } from "util";
+
+import { fetchBuffer, fetchJson } from "@main/utils/http";
 
 import { Updater } from ".";
 
-const VENCORD_SRC_DIR = join(__dirname, "..");
-const EQUICORD_DIR = join(__dirname, "../../");
+function findSourceRoot() {
+    let dir = __dirname;
+    for (let i = 0; i < 6; i++) {
+        if (existsSync(join(dir, ".git")) && existsSync(join(dir, "src", "userplugins"))) return dir;
+        const parent = dirname(dir);
+        if (parent === dir) break;
+        dir = parent;
+    }
+    return null;
+}
+
+const SOURCE_ROOT = findSourceRoot();
+
+function requireSourceRoot() {
+    if (!SOURCE_ROOT) throw new Error("当前是预构建包，没有源码仓库，无法在这里检查更新。请去 https://github.com/check134/Equicord-Plus/releases 下载最新版 zip，解压双击 install.bat 更新。");
+    return SOURCE_ROOT;
+}
 
 const execFile = promisify(cpExecFile);
 
@@ -35,7 +54,7 @@ const isFlatpak = process.platform === "linux" && !!process.env.FLATPAK_ID;
 if (process.platform === "darwin") process.env.PATH = `/usr/local/bin:${process.env.PATH}`;
 
 function git(...args: string[]) {
-    const opts = { cwd: VENCORD_SRC_DIR };
+    const opts = { cwd: requireSourceRoot() };
 
     if (isFlatpak) return execFile("flatpak-spawn", ["--host", "git", ...args], opts);
     else return execFile("git", args, opts);
@@ -45,7 +64,23 @@ async function getRepo() {
     return UPDATE_REPO_URL.replace(/\.git$/, "");
 }
 
+const RELEASES_URL = "https://github.com/check134/Equicord-Plus/releases";
+let pendingInstallDir: string | null = null;
+
+async function latestRelease() {
+    const data: any = await fetchJson("https://api.github.com/repos/check134/Equicord-Plus/releases/latest", {
+        headers: { Accept: "application/vnd.github+json", "User-Agent": "Equicord-Plus-Updater" }
+    });
+    const asset = data.assets?.find((a: any) => a.name.endsWith(".zip"));
+    if (!asset) throw new Error(`最新 Release 里没有 zip 包，请去 ${RELEASES_URL} 手动下载。`);
+    return { tag: data.tag_name as string, name: (data.name || data.tag_name) as string, url: asset.browser_download_url as string };
+}
+
 async function calculateGitChanges() {
+    if (!SOURCE_ROOT) {
+        const rel = await latestRelease();
+        return [{ hash: rel.tag, author: "check134", message: `预构建包更新 ${rel.name}（点更新将从 Releases 下载并安装）` }];
+    }
     await git("fetch", UPDATE_REPO_URL, UPDATE_BRANCH);
 
     const res = await git("log", "HEAD...FETCH_HEAD", "--pretty=format:%an/%H/%s");
@@ -61,12 +96,35 @@ async function calculateGitChanges() {
 }
 
 async function pull() {
+    if (!SOURCE_ROOT) {
+        const rel = await latestRelease();
+        const dir = join(tmpdir(), `equicord-plus-${rel.tag}`);
+        mkdirSync(dir, { recursive: true });
+        const zipPath = join(dir, "update.zip");
+        writeFileSync(zipPath, await fetchBuffer(rel.url, { headers: { "User-Agent": "Equicord-Plus-Updater" } }));
+        if (process.platform === "win32") {
+            await execFile("powershell", ["-NoProfile", "-Command", `Expand-Archive -LiteralPath '${zipPath}' -DestinationPath '${dir}' -Force`]);
+        } else {
+            await execFile("unzip", ["-o", zipPath, "-d", dir]);
+        }
+        if (!existsSync(join(dir, "install.bat")) && !existsSync(join(dir, "dist"))) throw new Error(`下载的更新包结构不对，请去 ${RELEASES_URL} 手动下载安装。`);
+        pendingInstallDir = dir;
+        return true;
+    }
     const res = await git("pull", "--ff-only", UPDATE_REPO_URL, UPDATE_BRANCH);
     return res.stdout.includes("Fast-forward") || res.stdout.includes("Already up to date");
 }
 
 async function build() {
-    const opts = { cwd: EQUICORD_DIR };
+    if (!SOURCE_ROOT) {
+        if (!pendingInstallDir) return true;
+        const bat = join(pendingInstallDir, "install.bat");
+        if (process.platform !== "win32" || !existsSync(bat)) throw new Error(`更新包已下载到 ${pendingInstallDir}，请手动运行里面的 install.bat，或去 ${RELEASES_URL} 下载。`);
+        spawn("cmd", ["/c", "start", "", bat], { cwd: pendingInstallDir, detached: true, stdio: "ignore" }).unref();
+        pendingInstallDir = null;
+        return true;
+    }
+    const opts = { cwd: requireSourceRoot() };
 
     const command = isFlatpak ? "flatpak-spawn" : "node";
     const args = isFlatpak ? ["--host", "node", "scripts/build/build.mjs"] : ["scripts/build/build.mjs"];
