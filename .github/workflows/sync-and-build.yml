@@ -1,0 +1,125 @@
+name: Sync upstream and build Equicord-Plus
+
+# 这个文件要同时存在于 main（默认分支）和 custom 两个分支：
+# - schedule 定时触发只认默认分支上的 workflow，所以 main 上必须有它；
+# - 它运行时会自己切到 custom 分支构建，custom 上有它是为了合并时不打架、手动触发也能选。
+# 实际上你只需要手动把这个文件上传到 main 一次，第一次运行合并 main -> custom 时它会自动带过去。
+
+"on":
+  schedule:
+    # 每天 UTC 20:17 = 北京时间次日 04:17
+    - cron: "17 20 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-and-build
+  cancel-in-progress: false
+
+jobs:
+  sync-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout custom branch (full history)
+        uses: actions/checkout@v4
+        with:
+          ref: custom
+          fetch-depth: 0
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Sync upstream into main, then main into custom
+        run: |
+          set -e
+          git remote add upstream https://github.com/Equicord/Equicord.git || git remote set-url upstream https://github.com/Equicord/Equicord.git
+          git fetch upstream main
+          git fetch origin main custom
+
+          # 1) 上游 -> main（同步分支，永远跟官方一致，只多一个 workflow 文件）
+          git checkout main
+          git merge upstream/main --no-edit
+          git push origin main
+
+          # 2) main -> custom（自定义分支，带汉化插件和管理器）
+          #    冲突时这里直接失败、不出包，等人工处理，绝不发坏包
+          git checkout custom
+          git merge main --no-edit
+          git push origin custom
+
+      - name: Pull latest plugins from equicord-plugins (single source of truth)
+        run: |
+          set -e
+          git clone --depth 1 https://github.com/check134/equicord-plugins.git /tmp/equicord-plugins
+          mkdir -p src/userplugins
+          rm -rf src/userplugins/vencordZhCN src/userplugins/githubPluginManager
+          cp -r /tmp/equicord-plugins/vencordZhCN src/userplugins/vencordZhCN
+          cp -r /tmp/equicord-plugins/githubPluginManager src/userplugins/githubPluginManager
+          # 有变化就提交回 custom，这样源码版用户在 Discord 里点更新也能拿到最新插件
+          git add src/userplugins/vencordZhCN src/userplugins/githubPluginManager
+          if ! git diff --cached --quiet; then
+            git commit -m "Sync plugins from check134/equicord-plugins"
+            git push origin custom
+          fi
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.29.0
+
+      - name: Install dependencies and build
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - name: Package release zip
+        run: |
+          set -e
+          mkdir -p package
+          cp -r dist package/dist
+          curl -L -o package/EquilotlCli.exe https://github.com/Equicord/Equilotl/releases/latest/download/EquilotlCli.exe
+          printf '@echo off\r\ncd /d "%%~dp0"\r\nset "BASE=%%~dp0"\r\nif "%%BASE:~-1%%"=="\\" set "BASE=%%BASE:~0,-1%%"\r\nset "EQUICORD_USER_DATA_DIR=%%BASE%%"\r\nset "EQUICORD_DIRECTORY=%%BASE%%\\dist\\desktop"\r\nset "EQUICORD_DEV_INSTALL=1"\r\necho Installing Equicord-Plus into Discord...\r\necho If Discord is running, the installer will close it automatically.\r\nEquilotlCli.exe --install\r\necho.\r\necho Done. Open Discord, go to Settings - Plugins, search VencordZhCN and GitHubPluginManager, turn both on.\r\npause\r\n' > package/install.bat
+          cat > package/说明.txt <<'TXT'
+          Equicord-Plus（自动构建版：Equicord 最新源码 + 汉化插件 + GitHub 插件管理器）
+
+          使用方法：
+          1. 解压这个 zip 到一个固定文件夹（不要放临时目录，注入后 Discord 会从这里加载，文件夹别删别改名）
+          2. 双击 install.bat
+          3. 打开 Discord，进设置 -> 插件，搜索 VencordZhCN 开启汉化；搜索 GitHubPluginManager 开启插件管理器
+
+          更新方法：去 GitHub 仓库的 Releases 页面下载最新 zip，解压覆盖（或换个文件夹解压后重新双击 install.bat）。
+
+          注意：
+          - 这会顶替你现在装的 Vencord/Equicord，Discord 里同一时间只能有一个，插件开关设置可能需要重新开启
+          - 插件管理器在这个预构建包里可以浏览，但真正从 GitHub 装新插件需要源码版
+          - Equicord 本身违反 Discord 服务条款，账号风险自行评估
+          TXT
+          # 内容清单验证，缺任何一个就失败
+          for f in package/dist/desktop package/EquilotlCli.exe package/install.bat package/说明.txt; do
+            test -e "$f" || { echo "缺少 $f"; exit 1; }
+          done
+          cd package && zip -r ../equicord-plus.zip . && cd ..
+          ls -lh equicord-plus.zip
+
+      - name: Compute release tag
+        id: tag
+        run: echo "tag=build-$(date +%Y%m%d)-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: Equicord-Plus ${{ steps.tag.outputs.tag }}
+          body: |
+            自动构建：Equicord 上游最新代码 + 汉化插件（VencordZhCN）+ GitHub 插件管理器。
+            下载 equicord-plus.zip，解压到固定文件夹，双击 install.bat 注入。
+          files: equicord-plus.zip
